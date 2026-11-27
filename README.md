@@ -1,111 +1,184 @@
 # Wettervorhersage MLOps Pipeline
 
 ## Projektübersicht
-Dieses Repository enthält eine MLOps-Pipeline zur Vorhersage von Niederschlag in den nächsten 2 Stunden. Die Pipeline wurde im Rahmen der Projektarbeit zum Thema FTI-Architektur und Featurestore erstellt.
 
-## Datenquelle
-- **Open-Meteo Weather API** (https://open-meteo.com/)
-- Kostenlos, keine API-Key nötig
-- Koordinaten: Zürich (47.4°N, 8.5°E)
+Dieses Repository enthält eine MLOps-Pipeline zur Vorhersage von Niederschlag in den
+nächsten 2 Stunden. Die Pipeline implementiert die FTI-Architektur (Feature, Training,
+Inference) mit dem **Hopsworks Feature Store** und der **Hopsworks Model Registry**.
+
+**Anwendungsfall:** "Muss ich einen Schirm einpacken?"
+Das Modell gibt die Wahrscheinlichkeit für Regen in 2 Stunden aus.
+
+---
+
+## Technologien
+
+| Komponente | Technologie |
+|------------|-------------|
+| Datenquelle | [Open-Meteo Weather API](https://open-meteo.com/) |
+| Feature Store | [Hopsworks](https://www.hopsworks.ai/) |
+| Model Registry | Hopsworks Model Registry |
+| ML-Framework | scikit-learn |
+| API/HTTP | requests |
+
+---
 
 ## Features
 
-| Feature | Typ | Beschreibung |
-|---------|-----|--------------|
-| `humidity_24h_avg` | Aggregiert (Batch) | Durchschnittliche Luftfeuchtigkeit der letzten 24 Stunden |
-| `cloud_cover_rt` | Real-Time (RT) | Aktueller Bewölkungsgrad in % |
+| Feature | Typ | Quelle | Beschreibung |
+|---------|-----|--------|--------------|
+| `humidity_24h_avg` | Aggregiert (Batch/NRT) | Feature Store (Hopsworks) | Durchschnittliche Luftfeuchtigkeit der letzten 24 Stunden |
+| `cloud_cover_rt` | Real-Time (RT) | Open-Meteo API (live) | Aktueller Bewölkungsgrad in % |
 
-## Label:
+**Label:** `rain_next_2h` — Hat es in den nächsten 2 Stunden geregnet? (Ja/Nein)
 
-- `rain_next_2h` (Hat es in den nächsten 2 Stunden geregnet? Ja/Nein)
-*Anwendungsfall:* "Muss ich einen Schirm einpacken?"
-Das Modell gibt die Wahrscheinlichkeit für Regen in 2h aus. Bei >50% Wahrscheinlichkeit empfiehlt sich ein Schirm. 
-Die Feature-Auswahl folgt meteorologischen Überlegungen: Die Luftfeuchtigkeit der letzten 24 Stunden (`humidity_24h_avg`) ist ein Indikator für die Feuchtigkeitsaufsättigung der Atmosphäre, während der aktuelle Bewölkungsgrad (`cloud_cover_rt`) ein direkter, echtzeitbasierter Hinweis auf potenzielle Niederschläge ist. Das Label `rain_next_2h` wird aus den historischen Niederschlagsdaten der API abgeleitet (Schwellenwert: > 0 mm).
+---
 
 ## Modell
-Als Modell wird ein `RandomForestClassifier` verwendet. Dieser eignet sich besonders für tabellarische Wetterdaten, da er nichtlineare Zusammenhänge modellieren kann, robust gegenüber Ausreissern ist und mit wenig Hyperparameter-Tuning gute Ergebnisse liefert. 
-Die Evaluation erfolgt über Accuracy, Precision, Recall und F1-Score, um sowohl die Gesamtperformance als auch die Balance zwischen false positives und false negatives zu bewerten.
 
-## Bekannte Limitation
+- **Algorithmus:** `RandomForestClassifier`
+- **Begründung:** Gut für tabellarische Daten, robust gegen Ausreisser, benötigt
+  wenig Hyperparameter-Tuning.
+- **Evaluation:** Accuracy, Precision, Recall, F1-Score
 
-- **Python-Version:** Entwickelt und getestet mit Python 3.14.2 (GitHub Codespaces Standard).
-  Das Paket `hopsworks` ist aktuell nur bis Python 3.12/3.13 kompatibel
-  (verwendet veraltetes `imp`-Modul).
-- **Lösung:** Features und Modell werden lokal als Parquet/CSV und joblib
-  gespeichert, was gemäss Aufgabenstellung zulässig ist.
+---
 
-## Umsetzung ohne Hopsworks (Lokale Speicherung)
-
-Da Hopsworks aufgrund der Python-Version nicht nutzbar ist, wurden die Hopsworks-Konzepte wie folgt lokal abgebildet:
-
-| Hopsworks-Konzept | Lokale Alternative | Datei |
-|-------------------|--------------------|-------|
-| Feature Group | Parquet/CSV-Datei | `data/weather_features.parquet` |
-| Feature View | Direktes Laden + Spalten-Mapping (`cloud_cover` → `cloud_cover_rt`) | Code in `training_pipeline.py` / `inference_pipeline.py` |
-| Model Registry | `joblib`-Datei | `models/rain_predictor.pkl` |
-
-Die FTI-Architektur (Feature, Training, Inference) ist dadurch vollständig erhalten, lediglich die Speicherung erfolgt im lokalen Dateisystem statt in einer verwalteten Featurestore-/Model-Registry-Cloud-Lösung.
-
-## Sicherheitshinweis
-
-Die Datei `.env` enthält einen Hopsworks API-Key und Minio-Zugangsdaten.
-Sie wurde der Vollständigkeit halber im Repository belassen, damit die Konfiguration nachvollziehbar ist. Ausserhalb einer Projektarbeit würden solche Credentials niemals im Klartext in einem Repository liegen, sondern über Secrets Management (z. B. GitHub Secrets, Vault, Environment Variables) bereitgestellt werden..
-
-## Architektur
+## Architektur (FTI)
 
 ### 1. Feature Pipeline (`feature_pipeline.py`)
-Die Pipeline aggregiert stündliche API-Daten über 14 Tage, berechnet das 24h-Rolling-Window für die Luftfeuchtigkeit und verknüpft diese mit dem aktuellen Echtzeit-Wert zur vollständigen Feature-Matrix.
-- Holt historische Wetterdaten von Open-Meteo API (14 Tage)
-- Berechnet aggregierte Features (24h Rolling Average)
-- Berechnet RT-Features (aktuelle Bewölkung)
-- Speichert Features lokal als Parquet und CSV
+
+1. Holt historische Wetterdaten von Open-Meteo API
+   - `past_days=14` + `forecast_days=1`
+   - Begrenzt auf aktuelle Zeit (keine weit in der Zukunft liegenden Prognosen)
+2. Berechnet Features:
+   - `humidity_24h_avg`: 24h-Rolling-Average der Luftfeuchtigkeit
+   - `cloud_cover_rt`: Aktueller Bewölkungsgrad
+3. Berechnet Label:
+   - `rain_next_2h`: Regen in den nächsten 2h (> 0 mm)?
+4. Bereinigt Daten:
+   - Entfernt Zeilen mit NaN-Labels (letzte 2 Zeilen durch shift)
+5. Speichert in Hopsworks:
+   - Erstellt Feature Group mit Primary Key `time` und Event Time `time`
+   - Fügt Features und Label in die Feature Group ein
 
 ### 2. Training Pipeline (`training_pipeline.py`)
-Nach dem Laden der Parquet-Datei wird ein stratifizierter Train-Test-Split durchgeführt (80/20), um sicherzustellen, dass sowohl Regen- als auch Nicht-Regen-Tage in beiden Sets vertreten sind.
-- Lädt Features aus lokaler Parquet-Datei
-- Trainiert einen `RandomForestClassifier`
-- Evaluiert mit Accuracy, Precision, Recall, F1
-- Speichert Modell als `joblib`-Datei
+
+1. Lädt Feature Group aus Hopsworks
+2. Erstellt Feature View mit Query über alle Features + Label
+3. Erstellt Training Dataset aus der Feature View
+4. Führt zeitbasierten Train-Test-Split durch (80/20)
+   - **Wichtig:** Kein zufälliger Split, sondern chronologisch.
+   - Verhindert Data Leakage bei Zeitreihen.
+5. Trainiert `RandomForestClassifier`
+6. Speichert Modell:
+   - Lokal als `joblib`-Datei (zulässig laut Aufgabenstellung)
+   - In Hopsworks Model Registry
 
 ### 3. Inference Pipeline (`inference_pipeline.py`)
-Die Echtzeit-Inferenz holt die aktuellsten stündlichen Messungen, berechnet daraus die erforderlichen Features in der identischen Struktur wie im Training und gibt die binäre Vorhersage inklusive Wahrscheinlichkeit aus.
-- Lädt trainiertes Modell
-- Holt aktuelle Wetterdaten von der API
-- Berechnet Features in Echtzeit
-- Sagt: Regen in 2h? (Ja/Nein) mit Wahrscheinlichkeiten
 
-### Weitere Dateien
-- `test_api.py`
-- Hilfsskript zur Prüfung der Open-Meteo API-Verbindung (nicht Teil der Pipeline).
+1. Lädt **aggregierte Features** aus der Feature View (neueste verfügbare Stunde)
+   - `humidity_24h_avg` kommt aus dem Feature Store
+2. Holt **RT-Feature** live von der Open-Meteo API
+   - `cloud_cover_rt` wird in Echtzeit abgefragt
+3. Lädt Modell aus Hopsworks Model Registry
+4. Führt Prediction für die aktuelle Stunde durch
+
+---
 
 ## Installation
 
-```bash
-pip install pandas requests scikit-learn pyarrow joblib
+### Voraussetzungen
 
-Ausführung
+- **Python 3.12 oder 3.13** (nicht 3.14!)
+- Hopsworks Account (kostenlos auf [hopsworks.ai](https://www.hopsworks.ai/))
+- Hopsworks API-Key (im Dashboard unter Settings → API Keys erstellen)
+
+### Schritte
+
+```bash
+# 1. Repository klonen
+git clone https://github.com/betweenbits12/mlops-weather-prediction.git
+cd mlops-weather-prediction
+
+# 2. Virtuelle Umgebung erstellen (Python 3.12 oder 3.13)
+python -m venv venv
+
+# Windows:
+venv\Scripts\activate
+
+# macOS/Linux:
+source venv/bin/activate
+
+# 3. Abhängigkeiten installieren
+pip install -r requirements.txt
+
+# 4. Umgebungsvariablen konfigurieren
+cp .env.example .env
+# .env bearbeiten und HOPSWORKS_API_KEY eintragen
+```
+
+---
+
+## Ausführung
+
 Die drei Pipelines müssen **nacheinander** ausgeführt werden:
-# 1. Features erstellen
-# Output: data/weather_features.parquet + .csv
+
+```bash
+# 1. Features erstellen und in Hopsworks speichern
 python feature_pipeline.py
 
-# 2. Modell trainieren
-# Output: models/rain_predictor.pkl
+# 2. Modell trainieren und in Registry speichern
 python training_pipeline.py
 
-# 3. Vorhersage
-# Output: Vorhersage Ja/Nein mit Wahrscheinlichkeit
+# 3. Vorhersage mit FTI-Architektur durchführen
 python inference_pipeline.py
+```
 
 Alternativ in einem Durchlauf:
+
+```bash
 python feature_pipeline.py && python training_pipeline.py && python inference_pipeline.py
+```
+
+---
+
+## Sicherheit
+
+- Die Datei `.env` enthält den Hopsworks API-Key und ist **nicht** im Repository enthalten.
+- `.env` steht in `.gitignore` und wird nie eingecheckt.
+- Stattdessen liegt `.env.example` im Repo (ohne echte Werte).
+- Falls du einen API-Key versehentlich eingecheckt hast:
+  1. Lösche den Key in Hopsworks und erstelle einen neuen
+  2. Entferne die `.env` aus dem Git-Index: `git rm --cached .env`
+  3. Committe die Änderung und force-pushe (oder rotiere den Key)
+
+---
 
 ## Reflexion und Limitationen
 
-Die Pipelines sind voll funktionsfähig und wurden erfolgreich getestet (`feature → training → inference` in einem Durchlauf).
+### Umgesetzt
+- Saubere FTI-Architektur mit Hopsworks Feature Store und Model Registry
+- Zeitbasierter Train-Test-Split (kein Data Leakage)
+- Korrekte Trennung von Batch-Features (Feature Store) und RT-Features (API)
+- Datenbereinigung: Keine Zukunftsdaten im Training, keine NaN-Labels
 
-Die einzige bewusste Abweichung vom empfohlenen Hopsworks-Workflow ist die lokale Speicherung: Aufgrund der Python-3.14-Inkompatibilität von `hopsworks` (verwendet entferntes `imp`-Modul) war keine Verbindung zum Featurestore möglich. Stattdessen wurden die Hopsworks-Konzepte (Feature Group, Feature View, Model Registry) durch lokale Parquet/CSV- und joblib-Dateien bgebildet. Die FTI-Architektur bleibt dadurch logisch erhalten, lediglich die Persistenzschicht ist vereinfacht.
+### Bekannte Limitationen
+- **Modellperformance:** Der Fokus lag auf der Architektur, nicht auf der
+  Modellgüte. Komplexere Modelle oder Feature Engineering könnten die
+  Vorhersagequalität verbessern.
+- **Zeitreihen-Split:** Der zeitliche Split ist simpel (80/20).
+  Fortgeschrittenere Methoden (z. B. Walk-Forward Validation) wären für
+  Produktivsysteme besser geeignet.
+- **Feature Store Online/Offline:** Die Feature Group ist online-enabled,
+  aber die Inference nutzt aktuell den Offline-Zugriff. Für sehr
+  latenzkritische Anwendungen könnte der Online-Feature Store genutzt werden.
+- **API-Abhängigkeit:** Die Inferenz benötigt eine Live-Verbindung zur
+  Open-Meteo API für das RT-Feature. Bei Ausfall fällt die Inferenz zurück.
+- **Stationarität:** Das Modell wurde auf Daten eines Standorts (Zürich)
+  trainiert. Für andere Standorte müsste das Modell neu trainiert werden.
 
-Für den produktiven Einsatz wäre ein Wechsel zu Python 3.12/3.13 und die Integration von Hopsworks als nächster Schritt empfohlen.
+---
 
-Maya Richter: Erstellt im Rahmen der CAS MLOps Projektarbeit.
+## Autor
+
+Maya Richter — CAS AI Operations, FHNW

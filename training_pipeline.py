@@ -1,46 +1,103 @@
 """
 Training Pipeline:
-Laedt lokale Features, trainiert Modell und speichert es.
-Hopsworks ist mit Python 3.14 inkompatibel, daher lokale Speicherung.
+Lädt Features aus Hopsworks Feature View, trainiert Modell
+und speichert es in der Hopsworks Model Registry.
 """
 
-import pandas as pd
-from sklearn.model_selection import train_test_split
-from sklearn.ensemble import RandomForestClassifier
-from sklearn.metrics import accuracy_score, precision_score, recall_score, f1_score
+import os
+
+import hopsworks
 import joblib
-from pathlib import Path
+import pandas as pd
+from dotenv import load_dotenv
+from sklearn.ensemble import RandomForestClassifier
+from sklearn.metrics import accuracy_score, f1_score, precision_score, recall_score
+
+load_dotenv()
+
+FEATURE_GROUP_NAME = "weather_features"
+FEATURE_GROUP_VERSION = 1
+FEATURE_VIEW_NAME = "weather_training_view"
+FEATURE_VIEW_VERSION = 1
+MODEL_NAME = "rain_predictor"
+MODEL_VERSION = 1
 
 
-def load_features(input_path="data/weather_features.parquet"):
-    """Laedt Features aus lokaler Datei (Parquet)."""
-    df = pd.read_parquet(input_path)
-    print(f"Features geladen: {len(df)} Zeilen, {len(df.columns)} Spalten")
-    return df
+def load_training_data_from_feature_store():
+    """
+    Lädt Daten über eine Feature View aus dem Hopsworks Feature Store.
+    Erstellt die Feature View falls sie noch nicht existiert.
+    """
+    project_name = os.getenv("HOPSWORKS_PROJECT_NAME", "wetter-prediction")
+    api_key = os.getenv("HOPSWORKS_API_KEY")
 
+    if not api_key:
+        raise ValueError(
+            "HOPSWORKS_API_KEY nicht gesetzt. "
+            "Bitte .env.example kopieren und ausfüllen."
+        )
 
-def prepare_data(df):
-    """Bereitet Features (X) und Label (y) vor."""
-    df = df.dropna()
-    feature_cols = ["humidity_24h_avg", "cloud_cover_rt"]
-    X = df[feature_cols]
-    y = df["rain_next_2h"]
+    print("   Verbindung zu Hopsworks...")
+    project = hopsworks.login(api_key_value=api_key, project=project_name)
+    fs = project.get_feature_store()
 
-    print(f"Trainingsset: {len(X)} Zeilen")
-    print(f"Features: {feature_cols}")
-    print(f"Regen-Ja: {y.sum()}, Regen-Nein: {len(y) - y.sum()}")
-
-    return X, y
-
-
-def train_model(X, y):
-    """Trainiert einen RandomForestClassifier."""
-    X_train, X_test, y_train, y_test = train_test_split(
-        X, y, test_size=0.2, random_state=42, stratify=y
+    # Feature Group laden
+    fg = fs.get_feature_group(
+        name=FEATURE_GROUP_NAME, version=FEATURE_GROUP_VERSION
     )
 
-    print(f"\nTrain: {len(X_train)}, Test: {len(X_test)}")
+    # Feature View erstellen oder laden
+    try:
+        fv = fs.get_feature_view(
+            name=FEATURE_VIEW_NAME, version=FEATURE_VIEW_VERSION
+        )
+        print(f"   Bestehende Feature View gefunden: {FEATURE_VIEW_NAME}")
+    except Exception:
+        print(f"   Erstelle neue Feature View: {FEATURE_VIEW_NAME}")
+        query = fg.select(["humidity_24h_avg", "cloud_cover_rt", "rain_next_2h"])
+        fv = fs.create_feature_view(
+            name=FEATURE_VIEW_NAME,
+            version=FEATURE_VIEW_VERSION,
+            query=query,
+            description="Training View für Regen-2h-Vorhersage",
+        )
 
+    # Training Dataset erstellen (als Pandas DataFrame)
+    print("   Lade Training Dataset aus Feature View...")
+    X_df, y_df = fv.training_data(description="Initial training dataset")
+
+    # Zusammenführen für einfachere Handhabung
+    df = pd.concat([X_df, y_df], axis=1)
+    df = df.dropna()
+
+    return df, fv
+
+
+def temporal_train_test_split(df, test_size=0.2):
+    """
+    Zeitbasierter Split: die ältesten Daten trainieren, die neuesten testen.
+    Verhindert Data Leakage bei Zeitreihen.
+    """
+    df = df.sort_values("time").reset_index(drop=True)
+    split_idx = int(len(df) * (1 - test_size))
+
+    train_df = df.iloc[:split_idx]
+    test_df = df.iloc[split_idx:]
+
+    feature_cols = ["humidity_24h_avg", "cloud_cover_rt"]
+    X_train = train_df[feature_cols]
+    y_train = train_df["rain_next_2h"]
+    X_test = test_df[feature_cols]
+    y_test = test_df["rain_next_2h"]
+
+    print(f"   Train: {len(X_train)} Zeilen ({train_df['time'].min()} bis {train_df['time'].max()})")
+    print(f"   Test:  {len(X_test)} Zeilen ({test_df['time'].min()} bis {test_df['time'].max()})")
+
+    return X_train, X_test, y_train, y_test
+
+
+def train_model(X_train, X_test, y_train, y_test):
+    """Trainiert einen RandomForestClassifier."""
     clf = RandomForestClassifier(n_estimators=50, random_state=42)
     clf.fit(X_train, y_train)
 
@@ -48,45 +105,61 @@ def train_model(X, y):
 
     metrics = {
         "accuracy": accuracy_score(y_test, y_pred),
-        "precision": precision_score(y_test, y_pred),
-        "recall": recall_score(y_test, y_pred),
-        "f1": f1_score(y_test, y_pred)
+        "precision": precision_score(y_test, y_pred, zero_division=0),
+        "recall": recall_score(y_test, y_pred, zero_division=0),
+        "f1": f1_score(y_test, y_pred, zero_division=0),
     }
 
     return clf, metrics
 
 
-def save_model(clf, output_dir="models"):
-    """Speichert Modell lokal (joblib)."""
-    Path(output_dir).mkdir(parents=True, exist_ok=True)
-    model_path = f"{output_dir}/rain_predictor.pkl"
-    joblib.dump(clf, model_path)
-    print(f"Modell gespeichert: {model_path}")
-    return model_path
+def save_model_to_registry(clf, fv, metrics):
+    """
+    Speichert Modell lokal und in der Hopsworks Model Registry.
+    """
+    # Lokale Sicherung (zulässig laut Aufgabenstellung)
+    os.makedirs("models", exist_ok=True)
+    local_path = "models/rain_predictor.pkl"
+    joblib.dump(clf, local_path)
+    print(f"   Modell lokal gespeichert: {local_path}")
+
+    # In Hopsworks Model Registry hochladen
+    print("   Lade Modell in Hopsworks Model Registry...")
+    model = fv.model_registry.sklearn.create_model(
+        name=MODEL_NAME,
+        version=MODEL_VERSION,
+        metrics={"f1": metrics["f1"]},
+        description="RandomForest für Regenvorhersage (2h)",
+        input_example=[50.0, 75.0],  # Beispiel: humidity_24h_avg, cloud_cover_rt
+        model_schema=None,
+    )
+    model.save(local_path)
+    print("   Modell in Registry hochgeladen.")
+
+    return model
 
 
 if __name__ == "__main__":
     print("=== Training Pipeline ===")
-    print("Laedt lokale Features (Parquet), trainiert Modell, speichert joblib.")
+    print("Lädt Features aus Hopsworks Feature View, trainiert Modell,")
+    print("speichert Modell in Hopsworks Model Registry.")
     print()
 
-    print("1. Features laden...")
-    df = load_features()
+    print("1. Training-Daten aus Feature Store laden...")
+    df, fv = load_training_data_from_feature_store()
+    print(f"   {len(df)} Zeilen geladen")
 
-    print("1. Features laden...")
-    df = load_features()
-
-    print("\n2. Daten vorbereiten...")
-    X, y = prepare_data(df)
+    print("\n2. Zeitbasierter Train-Test-Split...")
+    X_train, X_test, y_train, y_test = temporal_train_test_split(df)
 
     print("\n3. Modell trainieren...")
-    clf, metrics = train_model(X, y)
+    clf, metrics = train_model(X_train, X_test, y_train, y_test)
 
     print("\n4. Metriken (Testset):")
     for metric, value in metrics.items():
         print(f"   {metric}: {value:.4f}")
 
     print("\n5. Modell speichern...")
-    model_path = save_model(clf)
+    save_model_to_registry(clf, fv, metrics)
 
-    print("\nTraining Pipeline abgeschlossen!")
+    print("\n=== Training Pipeline abgeschlossen ===")

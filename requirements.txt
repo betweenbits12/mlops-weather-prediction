@@ -1,6 +1,10 @@
-pandas
-requests
-scikit-learn
-joblib
-pyarrow
-# hopsworks: nur mit Python <3.14 kompatibel
+# Python Version: 3.12 oder 3.13 (nicht 3.14!)
+# Hopsworks ist nicht mit Python 3.14 kompatibel.
+
+hopsworks==4.17.0
+pandas==2.2.3
+requests==2.32.3
+scikit-learn==1.6.1
+joblib==1.4.2
+pyarrow==19.0.0
+python-dotenv==1.0.1

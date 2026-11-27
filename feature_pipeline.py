@@ -1,28 +1,44 @@
 """
-Hinweis zur Feature Pipeline:
-Hopsworks Featurestore konnte nicht verwendet werden, da das Paket
-'hopsworks' mit Python 3.14 (Codespace-Standard) inkompatibel ist.
-Der Build bricht ab mit: ModuleNotFoundError: No module named 'imp'.
-Die geforderten Features (aggregiert + RT) werden daher lokal als
-Parquet/CSV gespeichert. Die Architektur bleibt identisch.
+Feature Pipeline:
+Holt Wetterdaten von Open-Meteo, berechnet Features und Label,
+und speichert sie im Hopsworks Feature Store (Feature Group).
 """
 
-import requests
+import os
+from datetime import datetime
+
+import hopsworks
 import pandas as pd
-from pathlib import Path
+import requests
+from dotenv import load_dotenv
+
+load_dotenv()
+
+API_URL = "https://api.open-meteo.com/v1/forecast"
+LAT, LON = 47.4, 8.5
 
 
 def fetch_weather_data():
-    """Holt Wetterdaten von Open-Meteo API."""
-    url = "https://api.open-meteo.com/v1/forecast"
+    """
+    Holt historische und kurzfristige Forecast-Daten von Open-Meteo.
+    Wichtig: forecast_days=1 begrenzt die Zukunftsdaten auf 1 Tag,
+    um Prognose-Anteil im Training zu minimieren.
+    """
     params = {
-        "latitude": 47.4,
-        "longitude": 8.5,
-        "hourly": ["temperature_2m", "relative_humidity_2m", "precipitation", "cloud_cover"],
-        "past_days": 14
+        "latitude": LAT,
+        "longitude": LON,
+        "hourly": [
+            "temperature_2m",
+            "relative_humidity_2m",
+            "precipitation",
+            "cloud_cover",
+        ],
+        "past_days": 14,
+        "forecast_days": 1,
     }
 
-    response = requests.get(url, params=params)
+    response = requests.get(API_URL, params=params, timeout=30)
+    response.raise_for_status()
     data = response.json()
 
     df = pd.DataFrame({
@@ -30,61 +46,131 @@ def fetch_weather_data():
         "temperature": data["hourly"]["temperature_2m"],
         "humidity": data["hourly"]["relative_humidity_2m"],
         "precipitation": data["hourly"]["precipitation"],
-        "cloud_cover": data["hourly"]["cloud_cover"]
+        "cloud_cover": data["hourly"]["cloud_cover"],
     })
 
     return df
 
 
+def filter_to_past_and_present(df):
+    """
+    Entfernt zukünftige Stunden, die noch keine Ground-Truth haben.
+    Open-Meteo liefert ohne Filter auch Stunden weit in die Zukunft.
+    """
+    now = pd.Timestamp.now().tz_localize(None)
+    # Stunden, die bereits begonnen haben oder aktuell sind
+    df = df[df["time"] <= now].copy()
+    return df
+
+
 def engineer_features(df):
-    """Berechnet aggregierte und RT-Features."""
+    """
+    Berechnet aggregierte und RT-Features sowie das Label.
+    """
     df = df.sort_values("time").reset_index(drop=True)
 
-    # Aggregiertes Feature: Durchschnittliche Luftfeuchtigkeit der letzten 24h
-    df["humidity_24h_avg"] = df["humidity"].rolling(window=24, min_periods=1).mean()
+    # Aggregiertes Feature: 24h-Durchschnitt der Luftfeuchtigkeit
+    df["humidity_24h_avg"] = (
+        df["humidity"].rolling(window=24, min_periods=1).mean()
+    )
 
-    # RT-Feature: Aktueller Bewoelkungsgrad
+    # RT-Feature: Aktueller Bewölkungsgrad (wie in API geliefert)
     df["cloud_cover_rt"] = df["cloud_cover"]
 
-    # Label: Hat es in den NAECHSTEN 2 Stunden geregnet?
-    df["rain_next_2h"] = (df["precipitation"].shift(-1) > 0) | (df["precipitation"].shift(-2) > 0)
-    df["rain_next_2h"] = df["rain_next_2h"].astype(int)
+    # Label: Regen in den nächsten 2 Stunden (> 0 mm)?
+    df["rain_next_2h"] = (
+        (df["precipitation"].shift(-1) > 0)
+        | (df["precipitation"].shift(-2) > 0)
+    ).astype(int)
 
     return df
 
 
-def save_features_locally(df, output_dir="data"):
-    """Speichert Features als Parquet (lokaler Ersatz fuer Featurestore)."""
-    Path(output_dir).mkdir(parents=True, exist_ok=True)
+def clean_data(df):
+    """
+    Entfernt Zeilen ohne gültiges Label.
+    Die letzten beiden Zeilen haben NaN in rain_next_2h wegen shift(-2).
+    """
+    before = len(df)
+    df = df.dropna(subset=["rain_next_2h", "humidity_24h_avg"])
+    after = len(df)
+    print(f"   Bereinigung: {before} → {after} Zeilen (NaN-Labels entfernt)")
+    return df.reset_index(drop=True)
 
-    output_path = f"{output_dir}/weather_features.parquet"
-    df.to_parquet(output_path, index=False)
-    print(f"Features gespeichert unter: {output_path}")
 
-    csv_path = f"{output_dir}/weather_features.csv"
-    df.to_csv(csv_path, index=False)
-    print(f"Features auch als CSV: {csv_path}")
+def save_to_feature_store(df):
+    """
+    Verbindet sich mit Hopsworks, erstellt/lädt eine Feature Group
+    und fügt die Daten ein.
+    """
+    project_name = os.getenv("HOPSWORKS_PROJECT_NAME", "wetter-prediction")
+    api_key = os.getenv("HOPSWORKS_API_KEY")
+
+    if not api_key:
+        raise ValueError(
+            "HOPSWORKS_API_KEY nicht gesetzt. "
+            "Bitte .env.example kopieren und ausfüllen."
+        )
+
+    print("   Verbindung zu Hopsworks...")
+    project = hopsworks.login(api_key_value=api_key, project=project_name)
+    fs = project.get_feature_store()
+
+    feature_group_name = "weather_features"
+    version = 1
+
+    # Spalten für die Feature Group (ohne Rohdaten, nur Features + Label)
+    feature_cols = ["time", "humidity_24h_avg", "cloud_cover_rt", "rain_next_2h"]
+    df_fg = df[feature_cols].copy()
+
+    try:
+        fg = fs.get_feature_group(name=feature_group_name, version=version)
+        print(f"   Bestehende Feature Group gefunden: {feature_group_name}")
+    except Exception:
+        print(f"   Erstelle neue Feature Group: {feature_group_name}")
+        fg = fs.create_feature_group(
+            name=feature_group_name,
+            version=version,
+            description="Wetter-Features für Regenvorhersage (2h)",
+            primary_key=["time"],
+            event_time="time",
+            online_enabled=True,
+        )
+
+    print(f"   Füge {len(df_fg)} Zeilen in Feature Group ein...")
+    fg.insert(df_fg, write_options={"wait_for_job": True})
+    print("   Einfügen abgeschlossen.")
+
+    return fg
 
 
 if __name__ == "__main__":
     print("=== Feature Pipeline ===")
-    print("Hinweis: Hopsworks ist mit Python 3.14 inkompatibel.")
-    print("Features werden lokal als Parquet gespeichert.")
+    print(f"Zeitstempel: {datetime.now().isoformat()}")
     print()
 
-    print("1. Wetterdaten abrufen...")
+    print("1. Wetterdaten von Open-Meteo abrufen...")
     df_raw = fetch_weather_data()
-    print(f"   {len(df_raw)} Zeilen geladen")
+    print(f"   {len(df_raw)} Zeilen roh geladen")
 
-    print("2. Features berechnen...")
-    df_features = engineer_features(df_raw)
-    print("   - Aggregiertes Feature: humidity_24h_avg")
-    print("   - RT-Feature: cloud_cover_rt")
-    print("   - Label: rain_next_2h")
+    print("2. Auf Vergangenheit + Gegenwart filtern...")
+    df_filtered = filter_to_past_and_present(df_raw)
+    print(f"   {len(df_filtered)} Zeilen nach Zeitfilter")
 
-    print("3. Features speichern...")
-    save_features_locally(df_features)
+    print("3. Features und Label berechnen...")
+    df_features = engineer_features(df_filtered)
+    print("   - humidity_24h_avg (24h Mittel, aggregiert)")
+    print("   - cloud_cover_rt (aktuell, RT)")
+    print("   - rain_next_2h (Label)")
 
-    print("\nFeature-Statistik:")
-    print(f"   Regen in den naechsten 2h: {df_features['rain_next_2h'].sum()} von {len(df_features)} Stunden")
-    print(f"   Daten von {df_features['time'].min()} bis {df_features['time'].max()}")
+    print("4. Daten bereinigen...")
+    df_clean = clean_data(df_features)
+
+    print("5. In Hopsworks Feature Store speichern...")
+    fg = save_to_feature_store(df_clean)
+
+    print()
+    print("=== Feature Pipeline abgeschlossen ===")
+    print(f"Zeitraum: {df_clean['time'].min()} bis {df_clean['time'].max()}")
+    print(f"Gesamtzeilen: {len(df_clean)}")
+    print(f"Regen-Stunden: {df_clean['rain_next_2h'].sum()}")
